@@ -969,13 +969,38 @@ ${JSON.stringify(pl).slice(0,45000)}`,{cache:false});
   if(found){dlg.close();location.hash='accounts';toast(`${found} item${found>1?'s':''} added to your inbox`)}
   else status.textContent='Nothing new found in email.';
 }
+/* The same purchase arrives with different text and dates from a bank sync and from a statement:
+   "Uber" on 2026-12-10 vs "UBER *TRIP HELP.UBER.COM" posted 2026-12-12. Match on exact cents within a
+   few days, closest date first, each existing row used at most once so two real $5 coffees both stay. */
+const TWIN_DAYS=4;
+const dayN=s=>Math.round(Date.UTC(+s.slice(0,4),+s.slice(5,7)-1,+s.slice(8,10))/864e5);
+const cents=n=>Math.round(Number(n)*100);
+function twinOf(t,cands,used){
+  const c=cents(t.amount),d=dayN(t.date),w=String(t.merchant||'').toLowerCase().match(/[a-z]{3,}/)?.[0];
+  let best=null,bs=1e9;
+  for(const x of cands){
+    if(used.has(x.id)||cents(x.amount)!==c)continue;
+    const gap=Math.abs(dayN(x.date)-d);if(gap>TWIN_DAYS)continue;
+    const s=gap-(w&&String(x.merchant||'').toLowerCase().includes(w)?0.5:0);
+    if(s<bs){bs=s;best=x}
+  }
+  if(best)used.add(best.id);
+  return best;
+}
 const PLAID_SERVER='Household Plaid';
-let syncing=false;
-async function syncPlaid(){
+let syncing=false,autoTried=false;
+function maybeAutoSync(){
+  if(autoTried||!mcp||S.status!=='live')return;
+  autoTried=true;
+  if(S.settings.plaid?.last===today())return;
+  syncPlaid(true);
+}
+async function syncPlaid(quiet){
+  quiet=quiet===true;
   if(syncing)return;
-  if(!mcp){toast('Bank sync needs the Household Plaid connector, which is not available in this view.');return}
-  if(!canWrite())return;
-  syncing=true;toast('Syncing banks and cards…');
+  if(!mcp){if(!quiet)toast('Bank sync needs the Household Plaid connector, which is not available in this view.');return}
+  if(quiet?S.status!=='live':!canWrite())return;
+  syncing=true;if(!quiet)toast('Syncing banks and cards…');
   try{
     const r=payloadOf(await mcp.callTool(PLAID_SERVER,'list_accounts',{}));
     const list=Array.isArray(r?.accounts)?r.accounts:[];
@@ -993,24 +1018,29 @@ async function syncPlaid(){
     const last=S.settings.plaid?.last,days=last?Math.min(730,Math.max(14,(daysAgo(last)||0)+10)):90;
     const t=payloadOf(await mcp.callTool(PLAID_SERVER,'get_transactions',{days}));
     const byId=new Map(S.tx.map(x=>[x.id,x])),nameOf={};for(const a of accts())if(a.plaidId)nameOf[a.plaidId]=a.name;
-    const add=[],moved=[];
+    const add=[],moved=[],linked=[];
+    const refs=new Set(S.tx.map(x=>x.plaidRef).filter(Boolean));
+    const loose=S.tx.filter(x=>x.source!=='plaid'&&!x.plaidRef),used=new Set();
     for(const x of Array.isArray(t?.transactions)?t.transactions:[]){
       if(!x||x.pending||!x.id)continue;
       const id='p_'+String(x.id).replace(/[^A-Za-z0-9_-]/g,''),date=parseDate(x.date),amount=Number(x.amount);
       if(!date||!Number.isFinite(amount)||amount===0)continue;
+      if(refs.has(id))continue;
       const old=byId.get(id);
+      if(!old){const tw=twinOf({date,amount,merchant:x.merchant},loose,used);
+        if(tw){linked.push({...tw,plaidRef:id,category:tw.category||String(x.category||'').slice(0,40)||undefined});continue}}
       if(old&&old.amount===amount&&old.date===date)continue;
       if(old&&old.date.slice(0,7)!==date.slice(0,7))moved.push(old);
       add.push({id,date,amount,merchant:old?.merchant||String(x.merchant||'').slice(0,120),category:old?.category||String(x.category||'').slice(0,40)||undefined,account:nameOf[x.account_id]||(x.account_name?String(x.account_name).slice(0,80):undefined),notes:old?.notes,source:'plaid'});
     }
     if(moved.length)await dropTx(moved);
-    if(add.length)saveTx(add);
+    if(add.length||linked.length)saveTx([...add,...linked]);
     S.settings.plaid={last:today()};writeDoc('settings/plaid',{last:today()},true);
     const probs=[...(r?.problems||[]),...(t?.problems||[])].map(x=>String(x?.institution||'An institution')).filter((v,i,arr)=>arr.indexOf(v)===i);
-    toast(`Synced ${updated+created} account${updated+created===1?'':'s'}${created?' ('+created+' new)':''} and ${add.length} transaction${add.length===1?'':'s'}.`+(probs.length?' Needs reconnecting: '+probs.join(', ')+'.':''));
+    if(!quiet||add.length||created||probs.length)toast(`${quiet?'Auto-synced':'Synced'} ${updated+created} account${updated+created===1?'':'s'}${created?' ('+created+' new)':''} and ${add.length} transaction${add.length===1?'':'s'}`+(linked.length?`, ${linked.length} matched to imported rows`:'')+'.'+(probs.length?' Needs reconnecting: '+probs.join(', ')+'.':''));
   }catch(e){
     const c=e?.code;
-    toast(c==='server_not_connected'||c==='not_in_manifest'?'Add the “Household Plaid” connector in Claude first, then sync again.':c==='approval_required'||c==='blocked_by_policy'||c==='not_granted'?'Bank access was not allowed for this page.':'Bank sync failed. Check that the Plaid server is running, then try again.');
+    if(!quiet)toast(c==='server_not_connected'||c==='not_in_manifest'?'Add the “Household Plaid” connector in Claude first, then sync again.':c==='approval_required'||c==='blocked_by_policy'||c==='not_granted'?'Bank access was not allowed for this page.':'Bank sync failed. Check that the Plaid server is running, then try again.');
   }
   syncing=false;
 }
@@ -1090,10 +1120,10 @@ function openImport(){
   function show(){
     const mem=merchantMemory();for(const t of parsed)if(!t.category)t.category=mem[t.merchant.toLowerCase()]||'';
     const dupKey=t=>t.date+'|'+t.amount.toFixed(2)+'|'+(t.merchant||'').toLowerCase();
-    const have=new Set(S.tx.map(dupKey));
-    for(const t of parsed)t.dup=have.has(dupKey(t));
+    const have=new Set(S.tx.map(dupKey)),synced=S.tx.filter(x=>x.source==='plaid'),used=new Set();
+    for(const t of parsed)t.dup=have.has(dupKey(t))||!!twinOf(t,synced,used);
     const fresh=parsed.filter(t=>!t.dup),spend=fresh.filter(t=>t.amount<0).reduce((s,t)=>s-t.amount,0),inc=fresh.filter(t=>t.amount>0).reduce((s,t)=>s+t.amount,0);
-    status.textContent=parsed.length?`${fresh.length} new (${parsed.length-fresh.length} already imported). Spending ${fmt(spend)}, money in ${fmt(inc)}. If those look swapped, flip the signs. ${fresh.filter(t=>!t.category).length} have no category.`:'';
+    status.textContent=parsed.length?`${fresh.length} new (${parsed.length-fresh.length} already on file from an import or bank sync). Spending ${fmt(spend)}, money in ${fmt(inc)}. If those look swapped, flip the signs. ${fresh.filter(t=>!t.category).length} have no category.`:'';
     prev.replaceChildren(parsed.length?h('div',{class:'prev'},parsed.slice(0,200).map(t=>h('div',{style:t.dup?'opacity:.45':''},h('span',null,t.date),h('span',null,t.merchant),h('span',null,t.category||'—'),h('span',{style:'text-align:right'},fmt2(t.amount))))):'');
     flip.hidden=catBtn.hidden=!parsed.length;catBtn.hidden=catBtn.hidden||!sample;
     go.disabled=!fresh.length;go.textContent=fresh.length?`Import ${fresh.length}`:'Import';
@@ -1135,7 +1165,7 @@ function openImport(){
     const fresh=parsed.filter(t=>!t.dup).map(t=>{const x={id:uid(),date:t.date,amount:Math.round(t.amount*100)/100,merchant:t.merchant,source:'import'};if(t.category)x.category=t.category;if(acct.value.trim())x.account=acct.value.trim();return x});
     saveTx(fresh);V.month=fresh.map(t=>t.date.slice(0,7)).sort().pop()||V.month;dlg.close();toast(`Imported ${fresh.length} transactions`);location.hash='cash-flow'}},
     h('h2',null,'Import a statement'),
-    h('div',{class:'small muted'},'Download a CSV from your card or bank site, or use a screenshot. Rows you have already imported are skipped.'),
+    h('div',{class:'small muted'},'Download a CSV from your card or bank site, or use a screenshot. Rows already on file, from an earlier import or a bank sync, are skipped.'),
     h('div',{class:'fields'},h('label',{class:'wide',for:'imp-file'},'File',file),h('label',{class:'wide',for:'imp-paste'},'Pasted text',paste),h('label',{class:'wide',for:'imp-acct'},'Which card or account is this?',acct)),
     h('div',{class:'row'},readBtn,flip,catBtn),status,prev,
     h('div',{class:'row',style:'justify-content:flex-end'},h('button',{type:'button',class:'btn',onclick:()=>dlg.close()},'Cancel'),go));
@@ -1319,7 +1349,7 @@ async function connect(){
   if(!cl?.use){S.status='local';render();return}
   const slow=setTimeout(()=>{if(S.status==='connecting'){S.status='slow';render()}},10000);
   cl.use('sample').then(async s=>{sample=s;if(s){const lim=await s.limits().catch(()=>null);toolsOK=!!lim?.tools}renderChat()});
-  cl.use('mcp').then(m=>{mcp=m});
+  cl.use('mcp').then(m=>{mcp=m;maybeAutoSync()});
   cl.use('user').then(async u=>{const can=await u?.can?.('data.write');if(can===false&&S.status!=='local'){S.readonly=true;if(S.status==='live'){S.status='readonly';render()}}});
   db=await cl.use('db');
   if(!db){clearTimeout(slow);S.status='local';render();return}
@@ -1328,7 +1358,7 @@ async function connect(){
       const m={};for(const d of snap.docs){m[d.id]=col==='accounts'||col==='goals'||col==='inbox'?{...d.data(),id:d.id}:{...d.data()};known.add(col+'/'+d.id)}
       S[col]=m;if(col==='ledger')rebuildTx();
       if(!snap.metadata.fromCache){S.loaded[col]=true;
-        if(COLS.every(c=>S.loaded[c])&&(S.status==='connecting'||S.status==='slow')){clearTimeout(slow);S.status=S.readonly?'readonly':'live';snapSoon()}}
+        if(COLS.every(c=>S.loaded[c])&&(S.status==='connecting'||S.status==='slow')){clearTimeout(slow);S.status=S.readonly?'readonly':'live';snapSoon();maybeAutoSync()}}
       render();if(!C.turns.length)renderChat();
     },()=>{clearTimeout(slow);S.status='error';render()});
   }

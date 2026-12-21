@@ -57,5 +57,10 @@ with a natural-language assistant. Being moved from a work Claude account to a p
   in Vercel, redeploy, and re-add the connector with the new URL.
 - In the old work account, delete the old "Household ledger" artifact and the scheduled task
   "Weekly investor email scan for Household ledger".
-- Known gaps: sync runs on click, not continuously; a CSV import overlapping a synced period will
-  duplicate transactions; sharing with a spouse is done from the artifact's Share menu (Contributor access).
+- Sync runs automatically once a day when the ledger is opened (and on click). It is still not continuous:
+  if nobody opens the ledger, nothing syncs.
+- Imports and bank syncs no longer duplicate each other: a row matches when the amount is identical to the
+  cent and the dates are within 4 days, each existing row matching at most once. A synced row that matches an
+  imported one is linked to it (`plaidRef`) instead of added. Trade-off: two different charges of the exact
+  same amount within 4 days, one only in the CSV and one only in Plaid, would be treated as one.
+- Sharing with a spouse is done from the artifact's Share menu (Contributor access).
